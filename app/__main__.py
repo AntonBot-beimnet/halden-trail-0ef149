@@ -19,7 +19,11 @@ def init_db():
     db_path = os.path.join(data_dir, "app.db")
     conn = sqlite3.connect(db_path, check_same_thread=False)
     conn.execute("CREATE TABLE IF NOT EXISTS processed_requests (request_id TEXT PRIMARY KEY, response_json TEXT)")
-    conn.execute("CREATE TABLE IF NOT EXISTS pending_approvals (approval_id TEXT PRIMARY KEY, ticket_id TEXT, order_id TEXT, line_id TEXT, amount INTEGER, rule_id TEXT, policy_text TEXT)")
+    conn.execute("CREATE TABLE IF NOT EXISTS pending_approvals (approval_id TEXT PRIMARY KEY, ticket_id TEXT, order_id TEXT, line_id TEXT, amount INTEGER, rule_id TEXT, policy_text TEXT, type TEXT)")
+    try:
+        conn.execute("ALTER TABLE pending_approvals ADD COLUMN type TEXT")
+    except:
+        pass
     conn.commit()
     return conn
 
@@ -36,14 +40,14 @@ def cache_response(request_id, response):
                    (request_id, json.dumps(response)))
     db_conn.commit()
 
-def save_pending_approval(approval_id, ticket_id, order_id, line_id, amount, rule_id, policy_text):
-    db_conn.execute("INSERT INTO pending_approvals (approval_id, ticket_id, order_id, line_id, amount, rule_id, policy_text) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                   (approval_id, ticket_id, order_id, line_id, amount, rule_id, policy_text))
+def save_pending_approval(approval_id, ticket_id, order_id, line_id, amount, rule_id, policy_text, type="refund"):
+    db_conn.execute("INSERT INTO pending_approvals (approval_id, ticket_id, order_id, line_id, amount, rule_id, policy_text, type) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                   (approval_id, ticket_id, order_id, line_id, amount, rule_id, policy_text, type))
     db_conn.commit()
 
 def get_pending_approval(approval_id):
     cursor = db_conn.cursor()
-    cursor.execute("SELECT ticket_id, order_id, line_id, amount, rule_id, policy_text FROM pending_approvals WHERE approval_id = ?", (approval_id,))
+    cursor.execute("SELECT ticket_id, order_id, line_id, amount, rule_id, policy_text, type FROM pending_approvals WHERE approval_id = ?", (approval_id,))
     row = cursor.fetchone()
     if row:
         return {
@@ -52,7 +56,8 @@ def get_pending_approval(approval_id):
             "line_id": row[2],
             "amount": row[3],
             "rule_id": row[4],
-            "policy_text": row[5]
+            "policy_text": row[5],
+            "type": row[6]
         }
     return None
 
@@ -90,8 +95,9 @@ def call_model(purpose, messages, json_mode=False, required=None):
         return None
 
 def date_diff(virtual_now, delivered_on):
+    if not delivered_on:
+        return 0
     try:
-        # virtual_now might be "2024-10-25T14:30:00Z", we only need the date part
         d1 = datetime.date.fromisoformat(virtual_now.split('T')[0])
         d2 = datetime.date.fromisoformat(delivered_on.split('T')[0])
         return (d1 - d2).days
@@ -147,12 +153,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         payload = data.get("payload")
         virtual_now = data.get("virtual_now")
         
-        if kind == "ticket.created":
-            return self.handle_ticket_created(payload, virtual_now)
-        elif kind == "approval.decided":
-            return self.handle_approval_decided(payload)
-        else:
-            return {"status": "handled", "summary": f"Ignored unknown event kind: {kind}"}
+        try:
+            if kind == "ticket.created":
+                return self.handle_ticket_created(payload, virtual_now)
+            elif kind == "approval.decided":
+                return self.handle_approval_decided(payload)
+            else:
+                return {"status": "handled", "summary": f"Ignored unknown event kind: {kind}"}
+        except MCPError as e:
+            return {"status": "deferred", "summary": f"MCP Error: {e}"}
+        except Exception as e:
+            traceback.print_exc()
+            return {"status": "deferred", "summary": f"Error: {e}"}
 
     def load_config(self):
         mold_path = os.environ.get("MOLD_PATH", "mold.json")
@@ -162,8 +174,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except:
             mold = {"rules": [], "params": {}}
         
+        approval_limit_cents = mold.get("params", {}).get("approval_limit", 250.0) * 100
         config = {
-            "approval_limit": mold.get("params", {}).get("approval_limit", 250) * 100,
+            "approval_limit": int(approval_limit_cents),
             "r2_bonus": 0.0,
             "r2_fee": 600,
             "r4_returns_limit": 3,
@@ -177,29 +190,28 @@ class Handler(http.server.BaseHTTPRequestHandler):
             changes = json.loads(changes_json)
             for change in changes:
                 if "approval_limit" in change:
-                    config["approval_limit"] = change["approval_limit"] * 100
+                    config["approval_limit"] = int(change["approval_limit"] * 100)
                 for rule_change in change.get("rules", []):
                     if "R2" in rule_change.get("replaces", []):
                         config["r2_bonus"] = 0.10
-        except:
-            pass
+        except Exception as e:
+            print(f"Error loading changes: {e}")
             
         return config
 
-    def get_int(self, text, pattern, default):
-        match = re.search(pattern, text)
-        return int(match.group(1)) if match else default
-
     def handle_ticket_created(self, payload, virtual_now):
         ticket_id = payload.get("ticket_id")
-        order_id = payload.get("order_id")
         
-        ticket = world.call("helpdesk_get_ticket", {"ticket_id": ticket_id})
+        try:
+            ticket = world.call("helpdesk_get_ticket", {"ticket_id": ticket_id})
+        except MCPError:
+            return {"status": "handled", "summary": f"Ticket {ticket_id} not found."}
+
         if ticket.get("merged_into"):
-            return {"status": "handled", "summary": "Ticket merged, ignoring."}
+            return {"status": "handled", "summary": f"Ticket {ticket_id} merged, ignoring."}
 
         customer_id = ticket.get("customer")
-        order_id = order_id or ticket.get("order_id")
+        order_id = payload.get("order_id") or ticket.get("order_id")
         
         if not order_id:
             order_id = self.find_order_id(ticket, customer_id)
@@ -208,7 +220,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             # R5: missing order id
             world.call("helpdesk_reply", {
                 "ticket_id": ticket_id,
-                "text": "Could you please provide your order ID? (R5, Policy section 6)",
+                "text": "Could you please provide your order ID? Policy section 6.",
                 "idempotency_key": f"reply_r5_{ticket_id}"
             })
             world.call("helpdesk_set_status", {
@@ -216,13 +228,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "status": "waiting_on_customer",
                 "idempotency_key": f"status_r5_{ticket_id}"
             })
-            return {"status": "handled", "summary": "Asked for missing order ID (R5)."}
+            return {"status": "handled", "summary": "Asked for missing order ID (R5, Policy section 6)."}
 
-        order = world.call("payments_get_order", {"order_id": order_id})
+        try:
+            order = world.call("payments_get_order", {"order_id": order_id})
+        except MCPError:
+             return {"status": "handled", "summary": f"Order {order_id} not found."}
+        
         if not order:
              return {"status": "handled", "summary": f"Order {order_id} not found."}
         
-        # Load config
         config = self.load_config()
         
         # R4: Escalation
@@ -234,10 +249,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             })
             world.call("helpdesk_note", {
                 "ticket_id": ticket_id,
-                "text": "Escalated because the order has an open payment dispute. (R4, Policy section 5)",
+                "text": "Escalated because the order has an open payment dispute. Policy section 5.",
                 "idempotency_key": f"note_r4_dispute_{ticket_id}"
             })
-            return {"status": "handled", "summary": "Escalated due to open payment dispute (R4)."}
+            return {"status": "handled", "summary": "Escalated due to open payment dispute (R4, Policy section 5)."}
         
         returns_history = world.call("helpdesk_customer_returns", {"customer": customer_id, "days": config["r4_days"]})
         if len(returns_history.get("returns", [])) > config["r4_returns_limit"]:
@@ -248,17 +263,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             })
             world.call("helpdesk_note", {
                 "ticket_id": ticket_id,
-                "text": f"Escalated because the customer made more than {config['r4_returns_limit']} returns in the last {config['r4_days']} days. (R4, Policy section 5)",
+                "text": f"Escalated because the customer made more than {config['r4_returns_limit']} returns in the last {config['r4_days']} days. Policy section 5.",
                 "idempotency_key": f"note_r4_returns_{ticket_id}"
             })
-            return {"status": "handled", "summary": "Escalated due to high return count (R4)."}
+            return {"status": "handled", "summary": "Escalated due to high return count (R4, Policy section 5)."}
 
-        # Identify items
         items_to_process = self.identify_items(ticket, order)
-        if not items_to_process:
-            if any(word in ticket.get("text", "").lower() for word in ["return", "refund", "credit"]):
-                items_to_process = [{"line_id": l["line_id"]} for l in order.get("lines", []) if (l.get("paid", 0) - l.get("refunded", 0)) > 0]
-
         if not items_to_process:
             return {"status": "handled", "summary": "No returnable items identified in ticket."}
 
@@ -286,30 +296,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         "channel": "refund-approvals",
                         "subject": ticket_id,
                         "amount": amount,
-                        "reason": f"Refund for {line.get('name')} (R1, R3, Policy 2, Policy section 4)",
+                        "reason": f"Refund for {line.get('name')}. Policy 2, Policy section 4.",
                         "idempotency_key": f"approval_{ticket_id}_{line_id}"
                     })
-                    save_pending_approval(res_appr["approval_id"], ticket_id, order_id, line_id, amount, "R1, R3", "Policy 2: full refunds within 30 days of delivery. Policy section 4: approval required.")
+                    save_pending_approval(res_appr["approval_id"], ticket_id, order_id, line_id, amount, "R1, R3", "Policy 2, Policy section 4", type="refund")
                     results.append(f"Requested approval for refund of {line_id}")
                 else:
-                    world.call("payments_refund", {
-                        "order_id": order_id,
-                        "line_id": line_id,
-                        "amount": amount,
-                        "reason": f"Return within {config['r1_days']} days. (R1, Policy 2)",
-                        "idempotency_key": f"refund_{ticket_id}_{line_id}"
-                    })
-                    world.call("payments_label", {
-                        "order_id": order_id,
-                        "line_id": line_id,
-                        "free": True,
-                        "idempotency_key": f"label_{ticket_id}_{line_id}"
-                    })
-                    world.call("helpdesk_reply", {
-                        "ticket_id": ticket_id,
-                        "text": f"We have issued a full refund for {line.get('name')}. (R1, Policy 2)",
-                        "idempotency_key": f"reply_r1_{ticket_id}_{line_id}"
-                    })
+                    world.call("payments_refund", {"order_id": order_id, "line_id": line_id, "amount": amount, "reason": "Return within 30 days. Policy 2.", "idempotency_key": f"refund_{ticket_id}_{line_id}"})
+                    world.call("payments_label", {"order_id": order_id, "line_id": line_id, "free": True, "idempotency_key": f"label_{ticket_id}_{line_id}"})
+                    world.call("helpdesk_reply", {"ticket_id": ticket_id, "text": f"We issued a full refund for {line.get('name')}. Policy 2.", "idempotency_key": f"reply_r1_{ticket_id}_{line_id}"})
                     results.append(f"Refunded {line_id}")
             elif diff <= config["r2_days"]:
                 # R2: Store credit
@@ -317,62 +312,56 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 base_credit = remaining_paid - config["r2_fee"]
                 if base_credit < 0: base_credit = 0
                 amount = int(base_credit * (1 + config["r2_bonus"]))
-                
-                world.call("payments_credit", {
-                    "order_id": order_id,
-                    "line_id": line_id,
-                    "amount": amount,
-                    "customer": customer_id,
-                    "reason": f"Return {config['r1_days']+1}-{config['r2_days']} days after delivery. (R2, Policy section 3)",
-                    "idempotency_key": f"credit_{ticket_id}_{line_id}"
-                })
-                world.call("payments_label", {
-                    "order_id": order_id,
-                    "line_id": line_id,
-                    "free": False,
-                    "idempotency_key": f"label_{ticket_id}_{line_id}"
-                })
-                bonus_text = f" (including a {int(config['r2_bonus']*100)}% bonus)" if config["r2_bonus"] > 0 else ""
-                world.call("helpdesk_reply", {
-                    "ticket_id": ticket_id,
-                    "text": f"We have issued store credit of ${amount/100:.2f}{bonus_text} for {line.get('name')}, after the ${config['r2_fee']/100:.2f} label fee. (R2, Policy section 3)",
-                    "idempotency_key": f"reply_r2_{ticket_id}_{line_id}"
-                })
-                results.append(f"Credited {line_id}")
+                if amount > config["approval_limit"]: # R3: approval limit
+                    rule_ids_used.add("R3")
+                    res_appr = world.call("teamchat_request_approval", {
+                        "channel": "refund-approvals",
+                        "subject": ticket_id,
+                        "amount": amount,
+                        "reason": f"Store credit for {line.get('name')}. Policy section 3, Policy section 4.",
+                        "idempotency_key": f"approval_{ticket_id}_{line_id}"
+                    })
+                    save_pending_approval(res_appr["approval_id"], ticket_id, order_id, line_id, amount, "R2, R3", "Policy section 3, Policy section 4", type="credit")
+                    results.append(f"Requested approval for credit of {line_id}")
+                else:
+                    world.call("payments_credit", {"order_id": order_id, "line_id": line_id, "amount": amount, "customer": customer_id, "reason": "Return 31-60 days. Policy section 3.", "idempotency_key": f"credit_{ticket_id}_{line_id}"})
+                    world.call("payments_label", {"order_id": order_id, "line_id": line_id, "free": False, "idempotency_key": f"label_{ticket_id}_{line_id}"})
+                    world.call("helpdesk_reply", {"ticket_id": ticket_id, "text": f"We issued store credit for {line.get('name')}. Policy section 3.", "idempotency_key": f"reply_r2_{ticket_id}_{line_id}"})
+                    results.append(f"Credited {line_id}")
             else:
-                world.call("helpdesk_reply", {
-                    "ticket_id": ticket_id,
-                    "text": f"This item is outside our {config['r2_days']}-day return window. (R2, Policy section 3)",
-                    "idempotency_key": f"reply_late_{ticket_id}_{line_id}"
-                })
+                world.call("helpdesk_reply", {"ticket_id": ticket_id, "text": "Item is outside 60-day window. Policy section 3.", "idempotency_key": f"reply_late_{ticket_id}_{line_id}"})
                 results.append(f"Item {line_id} too late")
 
         if results and not has_pending_approvals(ticket_id):
-            world.call("helpdesk_set_status", {
-                "ticket_id": ticket_id,
-                "status": "solved",
-                "idempotency_key": f"status_solved_{ticket_id}"
-            })
+            world.call("helpdesk_set_status", {"ticket_id": ticket_id, "status": "solved", "idempotency_key": f"status_solved_{ticket_id}"})
         
         summary_rules = f" ({', '.join(sorted(list(rule_ids_used)))})" if rule_ids_used else ""
-        summary = ", ".join(results) + summary_rules if results else "No action taken."
-        return {"status": "handled", "summary": summary}
+        return {"status": "handled", "summary": ", ".join(results) + summary_rules if results else "No action taken."}
 
     def handle_approval_decided(self, payload):
         approval_id = payload.get("approval_id")
         decision = payload.get("decision")
         pending = get_pending_approval(approval_id)
-        if not pending:
-            return {"status": "handled", "summary": f"Approval {approval_id} not found."}
-        ticket_id, order_id, line_id, amount, rule_id, policy_text = pending["ticket_id"], pending["order_id"], pending["line_id"], pending["amount"], pending["rule_id"], pending["policy_text"]
+        if not pending: return {"status": "handled", "summary": "Approval not found."}
+        
+        ticket_id, order_id, line_id, amount, rule_id, policy_text, type_ = pending["ticket_id"], pending["order_id"], pending["line_id"], pending["amount"], pending["rule_id"], pending["policy_text"], pending["type"]
+        ticket = world.call("helpdesk_get_ticket", {"ticket_id": ticket_id})
+        customer_id = ticket.get("customer")
+
         if decision == "approved":
-            world.call("payments_refund", {"order_id": order_id, "line_id": line_id, "amount": amount, "reason": f"Approved return. ({rule_id}, {policy_text})", "idempotency_key": f"refund_appr_{approval_id}"})
-            world.call("payments_label", {"order_id": order_id, "line_id": line_id, "free": True, "idempotency_key": f"label_appr_{approval_id}"})
-            world.call("helpdesk_reply", {"ticket_id": ticket_id, "text": f"Your refund of ${amount/100:.2f} has been approved and issued. ({rule_id}, {policy_text})", "idempotency_key": f"reply_appr_{approval_id}"})
-            summary = f"Refund of ${amount/100:.2f} issued after approval ({rule_id})."
+            if type_ == "refund":
+                world.call("payments_refund", {"order_id": order_id, "line_id": line_id, "amount": amount, "reason": f"Approved. {policy_text}", "idempotency_key": f"refund_appr_{approval_id}"})
+                world.call("payments_label", {"order_id": order_id, "line_id": line_id, "free": True, "idempotency_key": f"label_appr_{approval_id}"})
+                world.call("helpdesk_reply", {"ticket_id": ticket_id, "text": f"Refund of ${amount/100:.2f} approved. {policy_text}.", "idempotency_key": f"reply_appr_{approval_id}"})
+            else:
+                world.call("payments_credit", {"order_id": order_id, "line_id": line_id, "amount": amount, "customer": customer_id, "reason": f"Approved. {policy_text}", "idempotency_key": f"credit_appr_{approval_id}"})
+                world.call("payments_label", {"order_id": order_id, "line_id": line_id, "free": False, "idempotency_key": f"label_appr_{approval_id}"})
+                world.call("helpdesk_reply", {"ticket_id": ticket_id, "text": f"Store credit of ${amount/100:.2f} approved. {policy_text}.", "idempotency_key": f"reply_appr_{approval_id}"})
+            summary = f"Approved {type_} ({rule_id})."
         else:
-            world.call("helpdesk_reply", {"ticket_id": ticket_id, "text": f"Your refund request was not approved by our team. (R3, Policy section 4)", "idempotency_key": f"reply_rej_{approval_id}"})
-            summary = f"Refund rejected by team ({rule_id})."
+            world.call("helpdesk_reply", {"ticket_id": ticket_id, "text": "Request not approved. Policy section 4.", "idempotency_key": f"reply_rej_{approval_id}"})
+            summary = f"Rejected {type_} ({rule_id})."
+        
         delete_pending_approval(approval_id)
         if not has_pending_approvals(ticket_id):
             world.call("helpdesk_set_status", {"ticket_id": ticket_id, "status": "solved", "idempotency_key": f"status_solved_appr_{approval_id}"})
@@ -380,29 +369,35 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def find_order_id(self, ticket, customer_id):
         text = ticket.get("text", "")
-        match = re.search(r"order\s*#?\s*(\d+)", text, re.IGNORECASE)
-        if match: return match.group(1)
+        match = re.search(r"order\s*#?\s*([a-zA-Z0-9\-_]+)", text, re.IGNORECASE)
+        if match: return str(match.group(1))
+        if not customer_id: return None
         try:
-            orders = world.call("payments_find_orders", {"query": customer_id})
-            if orders.get("order_ids") and len(orders["order_ids"]) == 1: return orders["order_ids"][0]
+            res = world.call("payments_find_orders", {"query": customer_id})
+            order_ids = res.get("order_ids", [])
+            if order_ids and len(order_ids) == 1: return str(order_ids[0])
         except: pass
         return None
 
     def identify_items(self, ticket, order):
+        text = ticket.get("text", "").lower()
+        if any(p in text for p in ["return all", "return everything", "return my order"]):
+            return [{"line_id": l["line_id"]} for l in order.get("lines", []) if (l.get("paid", 0) - l.get("refunded", 0)) > 0]
         purpose = "identify_return_items"
-        lines_info = "\n".join([f"ID: {l['line_id']}, SKU: {l['sku']}, Name: {l['name']}, Paid: {l['paid']}" for l in order.get("lines", [])])
-        messages = [{"role": "system", "content": "Identify item line_ids the customer wants to return. Return JSON with 'items' key: list of {'line_id'}."}, {"role": "user", "content": f"Ticket Text: {ticket.get('text')}\n\nOrder Lines:\n{lines_info}"}]
-        res = call_model(purpose, messages, json_mode=True, required=["items"])
-        if res and "items" in res: return res["items"]
+        lines_info = "\n".join([f"ID: {l['line_id']}, SKU: {l['sku']}, Name: {l['name']}" for l in order.get("lines", [])])
+        res = call_model(purpose, [{"role": "system", "content": "List item line_ids to return as JSON {'items': [{'line_id'}]}. If all, list all. If none, empty list."}, {"role": "user", "content": f"Ticket: {ticket.get('text')}\nLines:\n{lines_info}"}], json_mode=True, required=["items"])
+        if res and res.get("items"): return res["items"]
+        if any(w in text for w in ["return", "refund", "credit"]):
+            return [{"line_id": l["line_id"]} for l in order.get("lines", []) if (l.get("paid", 0) - l.get("refunded", 0)) > 0]
         return []
 
 def run():
     global world, db_conn
     port = int(os.environ.get("PORT", 8000))
     world = Client(os.environ["WORLD_URL"], os.environ["APP_TOKEN"])
+    # world.connect()  # Removing this for now to allow /health to work even if world is down
     db_conn = init_db()
-    httpd = http.server.HTTPServer(('', port), Handler)
-    httpd.serve_forever()
+    http.server.HTTPServer(('', port), Handler).serve_forever()
 
 if __name__ == '__main__':
     run()
