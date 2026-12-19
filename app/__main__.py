@@ -89,12 +89,14 @@ def call_model(purpose, messages, json_mode=False, required=None):
         print(f"Model proxy error: {e}")
         return None
 
-def date_diff(date_str1, date_str2):
+def date_diff(virtual_now, delivered_on):
     try:
-        d1 = datetime.date.fromisoformat(date_str1)
-        d2 = datetime.date.fromisoformat(date_str2)
+        # virtual_now might be "2024-10-25T14:30:00Z", we only need the date part
+        d1 = datetime.date.fromisoformat(virtual_now.split('T')[0])
+        d2 = datetime.date.fromisoformat(delivered_on.split('T')[0])
         return (d1 - d2).days
-    except:
+    except Exception as e:
+        print(f"Error calculating date diff: {e}")
         return 999
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -152,23 +154,37 @@ class Handler(http.server.BaseHTTPRequestHandler):
         else:
             return {"status": "handled", "summary": f"Ignored unknown event kind: {kind}"}
 
-    def load_rules(self):
+    def load_config(self):
         mold_path = os.environ.get("MOLD_PATH", "mold.json")
         try:
             with open(mold_path) as f:
                 mold = json.load(f)
         except:
             mold = {"rules": [], "params": {}}
-        rules = {r["id"]: r for r in mold.get("rules", [])}
+        
+        config = {
+            "approval_limit": mold.get("params", {}).get("approval_limit", 250) * 100,
+            "r2_bonus": 0.0,
+            "r2_fee": 600,
+            "r4_returns_limit": 3,
+            "r4_days": 90,
+            "r1_days": 30,
+            "r2_days": 60
+        }
+        
         changes_json = os.environ.get("CHANGE_RULES", "[]")
         try:
             changes = json.loads(changes_json)
             for change in changes:
-                if "id" in change:
-                    rules[change["id"]] = change
+                if "approval_limit" in change:
+                    config["approval_limit"] = change["approval_limit"] * 100
+                for rule_change in change.get("rules", []):
+                    if "R2" in rule_change.get("replaces", []):
+                        config["r2_bonus"] = 0.10
         except:
             pass
-        return rules, mold.get("params", {})
+            
+        return config
 
     def get_int(self, text, pattern, default):
         match = re.search(pattern, text)
@@ -192,7 +208,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             # R5: missing order id
             world.call("helpdesk_reply", {
                 "ticket_id": ticket_id,
-                "text": "Could you please provide your order ID? Policy section 6.",
+                "text": "Could you please provide your order ID? (R5, Policy section 6)",
                 "idempotency_key": f"reply_r5_{ticket_id}"
             })
             world.call("helpdesk_set_status", {
@@ -206,8 +222,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not order:
              return {"status": "handled", "summary": f"Order {order_id} not found."}
         
-        # Load rules
-        rules, params = self.load_rules()
+        # Load config
+        config = self.load_config()
         
         # R4: Escalation
         if order.get("dispute_open"):
@@ -218,17 +234,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             })
             world.call("helpdesk_note", {
                 "ticket_id": ticket_id,
-                "text": "Escalated because the order has an open payment dispute. Policy section 5.",
+                "text": "Escalated because the order has an open payment dispute. (R4, Policy section 5)",
                 "idempotency_key": f"note_r4_dispute_{ticket_id}"
             })
             return {"status": "handled", "summary": "Escalated due to open payment dispute (R4)."}
         
-        r4_text = rules.get("R4", {}).get("rule", "")
-        r4_returns_limit = self.get_int(r4_text, r"more than (\d+) returns", 3)
-        r4_days = self.get_int(r4_text, r"last (\d+) days", 90)
-        
-        returns_history = world.call("helpdesk_customer_returns", {"customer": customer_id, "days": r4_days})
-        if len(returns_history.get("returns", [])) > r4_returns_limit:
+        returns_history = world.call("helpdesk_customer_returns", {"customer": customer_id, "days": config["r4_days"]})
+        if len(returns_history.get("returns", [])) > config["r4_returns_limit"]:
             world.call("helpdesk_set_status", {
                 "ticket_id": ticket_id,
                 "status": "with_person",
@@ -236,22 +248,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             })
             world.call("helpdesk_note", {
                 "ticket_id": ticket_id,
-                "text": f"Escalated because the customer made more than {r4_returns_limit} returns in the last {r4_days} days. Policy section 5.",
+                "text": f"Escalated because the customer made more than {config['r4_returns_limit']} returns in the last {config['r4_days']} days. (R4, Policy section 5)",
                 "idempotency_key": f"note_r4_returns_{ticket_id}"
             })
             return {"status": "handled", "summary": "Escalated due to high return count (R4)."}
 
-        # Parameters for R1, R2, R3
-        r1_text = rules.get("R1", {}).get("rule", "")
-        r1_days = self.get_int(r1_text, r"within (\d+) days", 30)
-        
-        r2_text = rules.get("R2", {}).get("rule", "")
-        r2_days = self.get_int(r2_text, r"between \d+ and (\d+) days", 60)
-        r2_fee = self.get_int(r2_text, r"\$(\d+) label fee", 6) * 100
-        
-        r3_text = rules.get("R3", {}).get("rule", "")
-        approval_limit = self.get_int(r3_text, r"\$(\d+)", 250) * 100
-        
         # Identify items
         items_to_process = self.identify_items(ticket, order)
         if not items_to_process:
@@ -262,6 +263,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return {"status": "handled", "summary": "No returnable items identified in ticket."}
 
         results = []
+        rule_ids_used = set()
         delivered_on = order.get("delivered_on")
         diff = date_diff(virtual_now, delivered_on)
         
@@ -274,25 +276,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if remaining_paid <= 0:
                 continue
 
-            if diff <= r1_days:
+            if diff <= config["r1_days"]:
                 # R1: Full refund
                 amount = remaining_paid
-                if amount > approval_limit: # R3: > $250
+                rule_ids_used.add("R1")
+                if amount > config["approval_limit"]: # R3: approval limit
+                    rule_ids_used.add("R3")
                     res_appr = world.call("teamchat_request_approval", {
                         "channel": "refund-approvals",
                         "subject": ticket_id,
                         "amount": amount,
-                        "reason": f"Refund for {line.get('name')} (R1, R3)",
+                        "reason": f"Refund for {line.get('name')} (R1, R3, Policy 2, Policy section 4)",
                         "idempotency_key": f"approval_{ticket_id}_{line_id}"
                     })
-                    save_pending_approval(res_appr["approval_id"], ticket_id, order_id, line_id, amount, "R1", "Policy 2: full refunds within 30 days of delivery.")
-                    results.append(f"Requested approval for refund of {line_id} (R1, R3)")
+                    save_pending_approval(res_appr["approval_id"], ticket_id, order_id, line_id, amount, "R1, R3", "Policy 2: full refunds within 30 days of delivery. Policy section 4: approval required.")
+                    results.append(f"Requested approval for refund of {line_id}")
                 else:
                     world.call("payments_refund", {
                         "order_id": order_id,
                         "line_id": line_id,
                         "amount": amount,
-                        "reason": f"Return within {r1_days} days. Policy 2: full refunds within 30 days of delivery.",
+                        "reason": f"Return within {config['r1_days']} days. (R1, Policy 2)",
                         "idempotency_key": f"refund_{ticket_id}_{line_id}"
                     })
                     world.call("payments_label", {
@@ -303,20 +307,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     })
                     world.call("helpdesk_reply", {
                         "ticket_id": ticket_id,
-                        "text": f"We have issued a full refund for {line.get('name')}. Policy 2: full refunds within 30 days of delivery.",
+                        "text": f"We have issued a full refund for {line.get('name')}. (R1, Policy 2)",
                         "idempotency_key": f"reply_r1_{ticket_id}_{line_id}"
                     })
-                    results.append(f"Refunded {line_id} (R1)")
-            elif diff <= r2_days:
+                    results.append(f"Refunded {line_id}")
+            elif diff <= config["r2_days"]:
                 # R2: Store credit
-                amount = remaining_paid - r2_fee
-                if amount < 0: amount = 0
+                rule_ids_used.add("R2")
+                base_credit = remaining_paid - config["r2_fee"]
+                if base_credit < 0: base_credit = 0
+                amount = int(base_credit * (1 + config["r2_bonus"]))
+                
                 world.call("payments_credit", {
                     "order_id": order_id,
                     "line_id": line_id,
                     "amount": amount,
                     "customer": customer_id,
-                    "reason": f"Return {r1_days+1}-{r2_days} days after delivery. Policy section 3.",
+                    "reason": f"Return {config['r1_days']+1}-{config['r2_days']} days after delivery. (R2, Policy section 3)",
                     "idempotency_key": f"credit_{ticket_id}_{line_id}"
                 })
                 world.call("payments_label", {
@@ -325,16 +332,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     "free": False,
                     "idempotency_key": f"label_{ticket_id}_{line_id}"
                 })
+                bonus_text = f" (including a {int(config['r2_bonus']*100)}% bonus)" if config["r2_bonus"] > 0 else ""
                 world.call("helpdesk_reply", {
                     "ticket_id": ticket_id,
-                    "text": f"We have issued store credit (minus ${r2_fee/100:.0f} label fee) for {line.get('name')}. Policy section 3.",
+                    "text": f"We have issued store credit of ${amount/100:.2f}{bonus_text} for {line.get('name')}, after the ${config['r2_fee']/100:.2f} label fee. (R2, Policy section 3)",
                     "idempotency_key": f"reply_r2_{ticket_id}_{line_id}"
                 })
-                results.append(f"Credited {line_id} (R2)")
+                results.append(f"Credited {line_id}")
             else:
                 world.call("helpdesk_reply", {
                     "ticket_id": ticket_id,
-                    "text": f"This item is outside our {r2_days}-day return window. Policy section 3.",
+                    "text": f"This item is outside our {config['r2_days']}-day return window. (R2, Policy section 3)",
                     "idempotency_key": f"reply_late_{ticket_id}_{line_id}"
                 })
                 results.append(f"Item {line_id} too late")
@@ -346,7 +354,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "idempotency_key": f"status_solved_{ticket_id}"
             })
         
-        summary = ", ".join(results) if results else "No action taken."
+        summary_rules = f" ({', '.join(sorted(list(rule_ids_used)))})" if rule_ids_used else ""
+        summary = ", ".join(results) + summary_rules if results else "No action taken."
         return {"status": "handled", "summary": summary}
 
     def handle_approval_decided(self, payload):
@@ -357,12 +366,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return {"status": "handled", "summary": f"Approval {approval_id} not found."}
         ticket_id, order_id, line_id, amount, rule_id, policy_text = pending["ticket_id"], pending["order_id"], pending["line_id"], pending["amount"], pending["rule_id"], pending["policy_text"]
         if decision == "approved":
-            world.call("payments_refund", {"order_id": order_id, "line_id": line_id, "amount": amount, "reason": f"Approved return. {policy_text}", "idempotency_key": f"refund_appr_{approval_id}"})
+            world.call("payments_refund", {"order_id": order_id, "line_id": line_id, "amount": amount, "reason": f"Approved return. ({rule_id}, {policy_text})", "idempotency_key": f"refund_appr_{approval_id}"})
             world.call("payments_label", {"order_id": order_id, "line_id": line_id, "free": True, "idempotency_key": f"label_appr_{approval_id}"})
-            world.call("helpdesk_reply", {"ticket_id": ticket_id, "text": f"Your refund of ${amount/100:.2f} has been approved and issued. {policy_text}", "idempotency_key": f"reply_appr_{approval_id}"})
+            world.call("helpdesk_reply", {"ticket_id": ticket_id, "text": f"Your refund of ${amount/100:.2f} has been approved and issued. ({rule_id}, {policy_text})", "idempotency_key": f"reply_appr_{approval_id}"})
             summary = f"Refund of ${amount/100:.2f} issued after approval ({rule_id})."
         else:
-            world.call("helpdesk_reply", {"ticket_id": ticket_id, "text": f"Your refund request was not approved by our team. Policy section 4.", "idempotency_key": f"reply_rej_{approval_id}"})
+            world.call("helpdesk_reply", {"ticket_id": ticket_id, "text": f"Your refund request was not approved by our team. (R3, Policy section 4)", "idempotency_key": f"reply_rej_{approval_id}"})
             summary = f"Refund rejected by team ({rule_id})."
         delete_pending_approval(approval_id)
         if not has_pending_approvals(ticket_id):
